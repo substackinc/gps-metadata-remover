@@ -1,3 +1,17 @@
+# v2.0.0
+- Dependency Updates
+  - Removes jDataView dependency, DataView is stable now
+
+- Switch to Typescript
+- Switch to vite + vitest
+- Use Logger instead of console.log
+
+# v1.1.2
+- Dependency Updates
+
+# v1.1.1
+- Dependency Updates
+
 # 1.1.0
 - Removes logs from production builds
 - Makes removal of XMP metadata optional
