@@ -21,15 +21,37 @@ import { Logger } from './logger'
 import { getString } from './gpsRemoverHelpers'
 
 
-const killGPS = async (startOffset: number, littleEndian: boolean, read: ReadFunction, write: WriteFunction) => {
+// A GPS IFD has at most ~32 defined tags; a larger count means the pointer is bogus.
+const MAX_PLAUSIBLE_GPS_IFD_ENTRIES = 64
+
+const killGPS = async (
+  startOffset: number,
+  littleEndian: boolean,
+  read: ReadFunction,
+  write: WriteFunction,
+  maxOffset?: number
+): Promise<boolean> => {
+  // Reject a GPS IFD pointer outside the EXIF payload: it would zero out image data.
+  if (maxOffset !== undefined && startOffset + 2 > maxOffset) {
+    Logger.warn('gps ifd offset is outside exif bounds; skipping', startOffset, maxOffset)
+    return false
+  }
   const entryNumberDataView = await readNextChunkIntoDataView(2, startOffset, read)
   const entries = entryNumberDataView.getUint16(0, littleEndian)
   const entryOffset = startOffset + 2
+  const bytesToWipe = entries * 12
+  if (
+    entries > MAX_PLAUSIBLE_GPS_IFD_ENTRIES ||
+    (maxOffset !== undefined && entryOffset + bytesToWipe > maxOffset)
+  ) {
+    Logger.warn('implausible gps ifd; skipping wipe', entries, entryOffset, bytesToWipe, maxOffset)
+    return false
+  }
   // kill 'em all
   Logger.debug('writing 0s on gps data...', entries, entryOffset)
-  const bytesToWipe = entries * 12
   const encodedWipeoutString = await getEncodedWipeoutString(bytesToWipe)
   await write(encodedWipeoutString, entryOffset, 'base64')
+  return true
 }
 
 const readTag = async (offset: number, littleEndian: boolean, read: ReadFunction) => {
@@ -77,8 +99,8 @@ const findGPSinExifTiff = async (
   ): Promise<boolean> => {
     const gpsOffset = await findGPSTagInTags(masterOffset, littleEndian, read)
     if(gpsOffset >= 0) {
-      await killGPS(gpsOffset, littleEndian, read, write)
-      return true
+      // Bare TIFF exposes no segment length, so this path relies on killGPS's entry-count cap.
+      return killGPS(gpsOffset, littleEndian, read, write)
     }
     return false
   }
@@ -89,17 +111,17 @@ const findGPSinExifJpg
     size: number,
     masterOffset: number,
     read: ReadFunction,
-    write: WriteFunction
+    write: WriteFunction,
+    maxOffset?: number
   ) => {
   Logger.debug('exifDataView', exifDataView, size)
   const littleEndian = isLittleEndian(exifDataView)
   Logger.debug('isLittleEndian?', littleEndian, exifDataView.getUint32(0))
   const gpsOffset = await findGPSTagInTags(masterOffset + 8, littleEndian, read)
   if (gpsOffset >= 0) {
-    await killGPS(gpsOffset + masterOffset, littleEndian, read, write)
-    return true
+    return killGPS(gpsOffset + masterOffset, littleEndian, read, write, maxOffset)
   }
-  
+
   return false
 }
 
@@ -126,7 +148,7 @@ export const imageGpsExifRemoverSkip
         const offsetOfExifData = offset + 8
         const exifDataView = await readNextChunkIntoDataView(pngCurrentTagSize, offsetOfExifData, read)
         Logger.info('png exif view', JSON.stringify(exifDataView))
-        removedGps = await findGPSinExifJpg(exifDataView, pngCurrentTagSize, offsetOfExifData, read, write)
+        removedGps = await findGPSinExifJpg(exifDataView, pngCurrentTagSize, offsetOfExifData, read, write, offsetOfExifData + pngCurrentTagSize)
       } else if (pngCurrentTag === PNG_ITXT_TAG && !skipXMPRemoval) {
         Logger.info('found itxt in png')
         const offsetOfPotentialXMPTag = offset + 8
@@ -170,8 +192,9 @@ export const imageGpsExifRemoverSkip
       // 2 byte size + 4 byte 'Exif' + 2 empty bytes
       offset += 8
       const exifDataView = await readNextChunkIntoDataView(sizeOfExifData, offset, read)
-      
-      removedGps = await findGPSinExifJpg(exifDataView, sizeOfExifData, offset, read, write)
+
+      // sizeOfExifData includes the 8-byte length + 'Exif\0\0' header before the TIFF payload.
+      removedGps = await findGPSinExifJpg(exifDataView, sizeOfExifData, offset, read, write, offset + sizeOfExifData - 8)
     }
   } else if (fileTypeTag === LITTLE_ENDIAN_TAG || fileTypeTag === BIG_ENDIAN_TAG) {
     const littleEndian = isLittleEndian(fileTypeDataView)
